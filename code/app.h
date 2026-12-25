@@ -9,36 +9,48 @@
 // ---- 调试图传开关：1 开、0 关 ----
 // 开：调试串口 B12/B13 接 USB-TTL 转接板，逐飞助手实时看二值图
 // 关：正式跑车时关掉，避免 USB 图传占用主循环时间
-#define DEBUG_VISUAL    (0)
+#define DEBUG_VISUAL    (1)
 
 // ---- 图像处理阈值（待现场标定）----
 #define IMG_THRESHOLD   (128)     // 固定二值化阈值，灰度大于它就算亮斑
 #define MIN_BLOB_AREA   (8)       // 最小光斑面积，用来滤掉噪点
 #define MAX_BLOB_AREA   (2000)    // 最大光斑面积，用来滤掉大片反光
 
-// ---- 相机内参（2026-12-14 标定，OpenCV 5.1.0 张正友法）----
-#define CAM_FX  (62.4653f)        // 焦距 fx，单位像素
-#define CAM_FY  (62.4896f)        // 焦距 fy，单位像素
-#define CAM_CX  (94.5076f)        // 光心 cx，单位像素
-#define CAM_CY  (49.4745f)        // 光心 cy，单位像素
+// ---- 相机内参（标定 v3：目前最好的一版，r=1.59 数值反解通过；OpenCV 5.1.0 张正友法）----
+#define CAM_FX  (64.04360450485542f)   // 焦距 fx，单位像素
+#define CAM_FY  (64.05096557633459f)   // 焦距 fy，单位像素
+#define CAM_CX  (92.48489848245498f)   // 光心 cx，单位像素
+#define CAM_CY  (55.10451300179362f)   // 光心 cy，单位像素
 
-// ---- 畸变系数（plumb_bob 模型）----
-#define CAM_K1  (0.13243f)        // 径向畸变 k1
-#define CAM_K2  (-0.13285f)       // 径向畸变 k2
-#define CAM_P1  (0.002206f)       // 切向畸变 p1
-#define CAM_P2  (0.024880f)       // 切向畸变 p2
-// 注：k3=-0.00274、p1 都极小，去畸变时忽略，误差可接受
+// ---- 畸变系数（plumb_bob 模型；源数据顺序为 k1,k2,p1,p2,k3）----
+#define CAM_K1  (0.18030705178909898f)    // 径向畸变 k1
+#define CAM_K2  (-0.17871884566493054f)   // 径向畸变 k2
+#define CAM_K3  (0.037538325282270205f)   // 径向畸变 k3，保留以改善边缘反解稳定性
+#define CAM_P1  (0.0010064207117361972f)  // 切向畸变 p1
+#define CAM_P2  (-0.0010852785908845913f) // 切向畸变 p2
 
-// ---- 相机系 -> 头部系 旋转矩阵 R_cam2head（外参待标定，先单位阵占位）----
-#define CAM_R00 (1.0f)
-#define CAM_R01 (0.0f)
-#define CAM_R02 (0.0f)
-#define CAM_R10 (0.0f)
-#define CAM_R11 (1.0f)
-#define CAM_R12 (0.0f)
-#define CAM_R20 (0.0f)
-#define CAM_R21 (0.0f)
-#define CAM_R22 (1.0f)
+// ---- 去畸变有效半径保护 ----
+// 目前最好的一版标定参数，r=1.59 数值反解通过：
+// r≤1.59 约覆盖全图 97.88% 整数像素，8 次迭代最大回代残差约 0.0715px；
+// 0.25px 亚像素网格约覆盖 97.85%，float32 最大残差约 0.0797px，无点超过 0.1px。
+// 真实角度精度和安装外参仍需独立验收。
+// 超出此半径就按“无目标”处理，让壳内走盲推
+#define UNDIST_MAX_R   (1.59f)
+
+// ---- 相机系 -> 头部系 旋转矩阵 R_cam2head ----
+// 拆成两部分：名义轴置换（由 4.1/4.2 轴向定义直接推出，安装零误差也必须有）
+//             × 安装角小误差（外参标定得到，当前未标定，先用单位阵）
+// 名义轴置换：头部 x(前)=相机 z，头部 y(左)=-相机 x，头部 z(上)=-相机 y
+// 即 d_head = (d_cam_z, -d_cam_x, -d_cam_y)
+#define CAM_R00 (0.0f)    // 名义：0
+#define CAM_R01 (0.0f)    // 名义：0
+#define CAM_R02 (1.0f)    // 名义：1
+#define CAM_R10 (-1.0f)   // 名义：-1
+#define CAM_R11 (0.0f)    // 名义：0
+#define CAM_R12 (0.0f)    // 名义：0
+#define CAM_R20 (0.0f)    // 名义：0
+#define CAM_R21 (-1.0f)   // 名义：-1
+#define CAM_R22 (0.0f)    // 名义：0
 
 // ---- 29 字节帧格式 ----
 #define FRAME_HEAD_1    (0x5A)    // 帧头第一个字节

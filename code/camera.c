@@ -35,7 +35,7 @@ uint8 camera_module_init(void)
     }
 
     // 固定曝光时间，防止信标过曝，数值待现场调
-    mt9v03x_set_exposure_time(200);
+    mt9v03x_set_exposure_time(250);
 
     // 返回成功
     return 0;
@@ -387,7 +387,8 @@ static uint16 camera_isqrt(uint32 x)
 
 // 第 7、8 步：质心 -> 去畸变 -> 内参反投影 -> 乘 R_cam2head -> 量化 int16
 // 结果写进 result 的 dx/dy/dz，供 wireless 模块组帧
-static void camera_project_direction(image_result_t *result)
+// 返回 1 表示解算成功，返回 0 表示质心超出有效半径、方向不可信
+static uint8 camera_project_direction(image_result_t *result)
 {
     float u = result->centroid_u;   // 质心 u（像素）
     float v = result->centroid_v;   // 质心 v（像素）
@@ -412,18 +413,30 @@ static void camera_project_direction(image_result_t *result)
     x = (u - CAM_CX) / CAM_FX;
     y = (v - CAM_CY) / CAM_FY;
 
+    // 保护：检查质心离光心的归一化半径，超出有效区就不信任去畸变模型
+    // 理由见 app.h：只信任已完成数值复核的半径范围，超半径目标不参与解算
+    r2 = x * x + y * y;
+    if(r2 > UNDIST_MAX_R * UNDIST_MAX_R)
+    {
+        // 方向不可信：清掉输出并返回失败，调用方会按“无目标”处理
+        result->dx = 0;
+        result->dy = 0;
+        result->dz = 0;
+        return 0;
+    }
+
     // 去畸变用不动点迭代：先假设理想坐标等于观测坐标
     xd = x;
     yd = y;
 
-    // 迭代 5 次，k1、k2 都不大，足够收敛
-    for(i = 0; i < 5; i++)
+    // 迭代 8 次：r 超过 1.2 后 5 次还没收敛完，8 次能在有效区内收敛
+    for(i = 0; i < 8; i++)
     {
         // 到光轴中心的距离平方
         r2 = xd * xd + yd * yd;
 
-        // 径向畸变系数，k3 很小这里忽略
-        radial = 1.0f + CAM_K1 * r2 + CAM_K2 * r2 * r2;
+        // 径向畸变系数，k3 很小但保留，边缘反解略准一点
+        radial = 1.0f + CAM_K1 * r2 + CAM_K2 * r2 * r2 + CAM_K3 * r2 * r2 * r2;
 
         // 切向畸变分量
         tx = 2.0f * CAM_P1 * xd * yd + CAM_P2 * (r2 + 2.0f * xd * xd);
@@ -443,7 +456,8 @@ static void camera_project_direction(image_result_t *result)
     dcy = dcy / len;
     dcz = dcz / len;
 
-    // 第 8 步：乘 R_cam2head 得到头部系方向（当前 R 是单位阵，外参待标定）
+    // 第 8 步：乘 R_cam2head 得到头部系方向
+    // 当前 R 只含名义轴置换（前=光轴、左=-右、上=-下），安装角待外参标定后叠加
     hx = CAM_R00 * dcx + CAM_R01 * dcy + CAM_R02 * dcz;
     hy = CAM_R10 * dcx + CAM_R11 * dcy + CAM_R12 * dcz;
     hz = CAM_R20 * dcx + CAM_R21 * dcy + CAM_R22 * dcz;
@@ -452,6 +466,9 @@ static void camera_project_direction(image_result_t *result)
     result->dx = (int16)(hx * 32767.0f);
     result->dy = (int16)(hy * 32767.0f);
     result->dz = (int16)(hz * 32767.0f);
+
+    // 解算成功
+    return 1;
 }
 
 // 加工一帧图像
@@ -491,12 +508,27 @@ void camera_process_image(const uint8 (*image)[MT9V03X_W], image_result_t *resul
         result->brightness = p->peak;
 
         // 第 7、8 步：去畸变、反投影、乘 R、量化，写进 result 的 dx/dy/dz
-        camera_project_direction(result);
+        // 返回 0 表示质心超出有效半径，方向不可信，整帧按无目标处理
+        if(camera_project_direction(result) == 0)
+        {
+            // 超出保护半径：整帧按无目标处理，壳内会走盲推
+            result->target_count = 0;
+            result->centroid_u = 0.0f;
+            result->centroid_v = 0.0f;
+            result->width = 0;
+            result->brightness = 0;
 
-        // 把本帧质心存进预留区，第二版“最近帧锁定”直接读这里
-        last_centroid_u = result->centroid_u;
-        last_centroid_v = result->centroid_v;
-        last_target_valid = 1;
+            // 无效目标不更新最近帧状态，第二版冷启动时也不会拿它当参考
+            last_target_valid = 0;
+            confirm_count = 0;
+        }
+        else
+        {
+            // 方向可信，把本帧质心存进预留区，第二版“最近帧锁定”直接读这里
+            last_centroid_u = result->centroid_u;
+            last_centroid_v = result->centroid_v;
+            last_target_valid = 1;
+        }
     }
     else
     {
