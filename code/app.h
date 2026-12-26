@@ -74,4 +74,22 @@
 // #define LOCK_CONFIRM_FRAMES  (5)    // 连续多少帧确认后才算锁定
 // #define LOCK_MAX_JUMP        (20)   // 相邻帧质心允许的最大位移（像素），超过视为新目标
 
+// ---- IMU 参数（逐飞 IMU660RC / LSM6DSV16X，1000Hz HAODR）----
+#define IMU_CALIB_SAMPLES   (100)     // 上电静止零偏校准采样点数（100 点约 0.1 秒）
+#define IMU_DT_S            (0.001f)  // 1000Hz 采样周期（秒）
+#define IMU_DELTA_MAX_LSB   (500)     // 单帧增量截断上限：±5°（0.01°/LSB 对应 ±500）
+
+// ---- IMU 轴 -> 头部坐标系 (FLU: x前/y左/z上) 映射矩阵 ----
+// 桌面调通阶段先用恒等矩阵（直接输出模块丝印 X/Y/Z）
+// 装到头部结构后，按实际贴装朝向把下面 9 个数改成对应的 ±1 / 0 即可
+#define IMU_R00 (1.0f)
+#define IMU_R01 (0.0f)
+#define IMU_R02 (0.0f)
+#define IMU_R10 (0.0f)
+#define IMU_R11 (1.0f)
+#define IMU_R12 (0.0f)
+#define IMU_R20 (0.0f)
+#define IMU_R21 (0.0f)
+#define IMU_R22 (1.0f)
+
 #endif

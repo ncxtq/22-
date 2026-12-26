@@ -4,6 +4,7 @@
 #define _imu_h
 
 #include "zf_common_headfile.h"
+#include "app.h"
 
 // 一帧的 IMU 增量结果
 typedef struct
@@ -14,10 +15,11 @@ typedef struct
     uint16 acc_norm;      // ‖f‖，单位 1 mg
 } imu_delta_t;
 
-// 初始化 IMU，返回 0 成功、非 0 失败
+// 初始化 IMU（1000Hz HAODR + 静止零偏校准 + Smart FIFO），返回 0 成功、非 0 失败
 uint8 imu_init(void);
 
-// 取走“上一帧曝光时刻到本帧曝光时刻”的积分增量并清零
-void imu_get_delta(imu_delta_t *delta);
+// 读取 FIFO 积分得到帧间增量并计算加速度模值 ‖f‖
+// 返回 0 正常；返回非 0 表示 IMU 离线或单帧增量超过 ±5° 已截断（对应状态位 bit1）
+uint8 imu_get_delta(imu_delta_t *delta);
 
 #endif
