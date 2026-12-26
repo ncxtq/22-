@@ -32,7 +32,13 @@ uint8 camera_frame_ready(void);
 // 返回最新一帧图像的首地址，用法：image[行][列]
 uint8 (*camera_get_image(void))[MT9V03X_W];
 
-// 读取本帧曝光时刻的时间戳（微秒），当前为占位
+// 读取当前系统微秒时钟（GPT1 硬件计数，供全工程统一时间基准用）
+uint32 camera_get_now_us(void);
+
+// CSI 帧完成中断中调用：立刻打本帧时间戳并更新帧间隔
+void camera_on_frame_irq(void);
+
+// 读取最近一帧完成时刻的时间戳（微秒）
 uint32 camera_get_timestamp_us(void);
 
 // 通知“这一帧已处理完”，准备等下一帧

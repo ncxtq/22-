@@ -4,21 +4,39 @@
 #include "camera.h"
 #include <math.h>   // 归一化向量要用 sqrtf，RT1064 带硬件 FPU，开销很小
 
-// 本帧曝光完成时刻（微秒），由 CSI 中断打点写入，是正式功能（无线帧时间戳用它）
+// 本帧完成时刻（微秒），由 CSI 中断直接打点写入，供无线帧时间戳使用
 volatile uint32 camera_timestamp_us = 0;
 
-// 打开 DWT 秒表（无线帧时间戳用它），开机时调用一次，正式功能
+// 相邻两帧的时间间隔（微秒），60fps 下正常约 16667，方便在 Keil Watch 观察帧率与抖动
+volatile uint32 camera_frame_dt_us = 0;
+
+// 初始化硬件微秒定时器 GPT1（75MHz / 75 = 1MHz，每跳 1 下 = 1 微秒）
+// 32 位计数器约 71.5 分钟自然回绕一次，替代会每 7.16 秒突跳的 DWT->CYCCNT/600
 static void timing_init(void)
 {
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // 打开调试跟踪使能
-    DWT->CYCCNT = 0;                                   // 计数器清零
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;               // 启动周期计数
+    timer_init(GPT_TIM_1, TIMER_US);   // 初始化 GPT1 为 1 微秒计时模式
+    GPT1->CR |= GPT_CR_FRR_MASK;       // 设为自由运行模式，计满 0xFFFFFFFF 后自动从 0 继续
+    timer_start(GPT_TIM_1);            // 启动计时
+}
+
+// 读取当前系统微秒时刻（全工程统一时钟源）
+uint32 camera_get_now_us(void)
+{
+    return timer_get(GPT_TIM_1);
+}
+
+// CSI 帧完成中断调用：在整帧 DMA 搬完瞬间打时间戳，并算出与上一帧的时间间隔
+void camera_on_frame_irq(void)
+{
+    uint32 now = timer_get(GPT_TIM_1);              // 读当前微秒计数
+    camera_frame_dt_us = now - camera_timestamp_us; // 无符号相减，自动兼容 32 位自然回绕
+    camera_timestamp_us = now;                      // 保存本帧时间戳
 }
 
 // 摄像头初始化，内部循环重试直到成功
 uint8 camera_module_init(void)
 {
-    timing_init();   // 打开 DWT 秒表（无线帧时间戳用它）
+    timing_init();   // 启动 GPT1 硬件微秒时钟
 
     // 反复尝试初始化，直到库返回成功
     while(1)
@@ -44,13 +62,8 @@ uint8 camera_module_init(void)
 // 判断是否有一帧新图像采好
 uint8 camera_frame_ready(void)
 {
-    // 有一帧新图像采好了
     if(mt9v03x_finish_flag == 1)
     {
-        // 打点：把主循环发现帧完成的时刻当作本帧曝光完成时刻（微秒）
-        // 主循环每几百纳秒就轮询一次这里，这个时刻离真正的曝光完成只差几微秒，
-        // 对“相邻帧间隔抖动”的测量没有影响
-        camera_timestamp_us = DWT->CYCCNT / 600;
         return 1;
     }
     return 0;
@@ -63,10 +76,9 @@ uint8 (*camera_get_image(void))[MT9V03X_W]
     return mt9v03x_image;
 }
 
-// 读取曝光时间戳（占位）
+// 读取最近一帧完成时刻的时间戳（微秒）
 uint32 camera_get_timestamp_us(void)
 {
-    // 返回 CSI 完成中断里打点记录的本帧曝光时刻（微秒）
     return camera_timestamp_us;
 }
 
