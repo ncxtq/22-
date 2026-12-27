@@ -5,21 +5,26 @@
 #include "camera.h"               // 取流 + 图像加工模块
 #include "imu.h"                  // IMU 模块
 #include "wireless.h"             // 无线发送模块
-#include <string.h>               // memcpy 用，把原始帧拷进图传缓冲
+#include <string.h>               // memcpy 用，把原始帧拷进独立工作缓冲
 
-#if DEBUG_VISUAL
-// 图传拷贝缓冲：主循环把当前原始帧拷进来，再交给逐飞助手发送
-// 为什么拷贝一份：库是双缓冲采图，直接发 mt9v03x_image 会在发送期间被下一帧覆盖，
-// 拷贝后画面稳定不撕裂
-static uint8 assistant_image[MT9V03X_H][MT9V03X_W];
-#endif
+// 独立帧工作缓冲：主循环把当前帧拷出来再做图像处理和图传
+// 作用：把可能受 DMA 影响的窗口压到 ~30us 拷贝期，拷贝完成后算法与图传期间绝不再被覆写；
+//       同时替代原来的 assistant_image，不额外多占内存
+static uint8 frame_image[MT9V03X_H][MT9V03X_W];
+
+// 与当前 frame_image 配套的本帧时间戳（微秒），不加 static 方便在 Keil Watch 观察
+uint32 main_frame_ts_us = 0;
 
 // 主函数：程序从这里开始
 int main(void)
 {
-    image_result_t img;      // 存放一帧图像的处理结果
-    imu_delta_t imu;         // 存放一帧的 IMU 增量
-    uint8 status = 0;        // 状态位，先默认 0
+    image_result_t img;      // 存放一帧图像的处理结果（目标数、方向、宽度、亮度）
+    imu_delta_t imu;         // 存放一帧的 IMU 增量结果（Δρ/Δθ/Δψ 和加速度模值 ‖f‖）
+    uint8  status = 0;       // 帧状态位（bit0 无目标 / bit1 IMU 异常 / bit2 过曝）
+    uint32 last_seq = 0;     // 主循环上一次处理完的帧序号，用来判断有没有新帧到达
+    uint32 seq_before = 0;   // 拷贝整帧图像前读到的帧序号
+    uint32 seq_after = 0;    // 拷贝整帧图像后复核的帧序号（与 seq_before 一致说明期间未进新帧中断）
+    uint32 frame_ts = 0;     // 拷贝过程中暂存的本帧微秒时间戳
 
     // 初始化系统时钟为 600MHz
     clock_init(SYSTEM_CLOCK_600M);
@@ -35,63 +40,63 @@ int main(void)
     // 注意：115200 下 188x120 一帧约 2 秒，慢但能看，适合静态调参
     seekfree_assistant_interface_init(SEEKFREE_ASSISTANT_DEBUG_UART);
 
-    // 配置图传图像信息：发原始灰度图（内容来自 assistant_image 拷贝缓冲）
-    seekfree_assistant_camera_information_config(SEEKFREE_ASSISTANT_MT9V03X, assistant_image[0], MT9V03X_W, MT9V03X_H);
+    // 配置图传图像信息：直接发私有工作缓冲 frame_image，不再多开一份 assistant_image
+    seekfree_assistant_camera_information_config(SEEKFREE_ASSISTANT_MT9V03X, frame_image[0], MT9V03X_W, MT9V03X_H);
 
     // 标记点显示已关闭（质心点/光心点不再画在图像上）
     // 以后想恢复时，先声明 mark_x[2]、mark_y[2]，再按官方库的用法调用：
     // seekfree_assistant_camera_boundary_config(XY_BOUNDARY, 1, &mark_x[0], &mark_x[1], NULL, &mark_y[0], &mark_y[1], NULL);
 #endif
 
-    // 初始化摄像头（内部已含重试）
+    // 初始化摄像头（内部已含重试与 GPT1 微秒时钟启动）
     camera_module_init();
 
-    // 初始化 IMU
+    // 初始化 IMU（1000Hz HAODR + 静止零偏校准 + Smart FIFO）
     imu_init();
 
     // 初始化无线发送
     wireless_init();
 
     // 打开内核可屏蔽中断总开关，使 CPU 可以响应已经配置好的中断
-    // 注意：这里不负责配置具体外设；CSI 等外设的中断源和 NVIC 通道，
-    // 仍由各自的驱动初始化函数配置和使能
     interrupt_global_enable(0);
 
-    // 中断与主循环的分工：
-    // 1、CSI 帧完成中断只做记录完成缓冲区、切换双缓冲、置完成标志等短操作，
-    //    保证摄像头事件得到及时响应，不在中断里执行耗时图像算法
-    // 2、主循环通过 camera_frame_ready() 发现新帧后，再执行二值化、连通域、
-    //    质心和组帧等耗时处理，避免长时间占用中断、影响其他外设
-    // 3、中断可能异步修改共享帧信息，因此图像指针、时间戳和完成标志，
-    //    必须注意帧间对应关系与访问一致性
-    //
-    // 主循环：每来一帧就按流水线处理一遍
+    // 主循环：靠帧序号变化检测新帧 -> 拷出独立帧与时间戳 -> 加工图像 -> 读 IMU -> 组帧发送
     while(1)
     {
-        // 判断是否有一帧新图像采好
-        if(camera_frame_ready())
+        // 只要最新帧序号不等于上次已处理的帧序号，说明有新帧完成
+        if(camera_get_frame_seq() != last_seq)
         {
-            // 1、加工图像：二值化、连通域、质心
-            camera_process_image(camera_get_image(), &img);
+            // 1、拷贝整帧图像与配套时间戳（受限于逐飞库双缓冲回调，不能算硬件级绝对零撕裂，
+            //    但通过拷贝前后比对帧序号 + __DMB() 内存屏障，可把风险窗压缩到 ~30us 拷贝期，
+            //    并保证拷贝期间若撞上 CSI 中断会自动重拷）
+            do
+            {
+                seq_before = camera_get_frame_seq();                               // 拷贝前先读帧序号
+                __DMB();                                                           // 内存屏障：防止后续读取被提前重排
+                frame_ts = camera_get_timestamp_us();                              // 读该帧对应的时间戳
+                memcpy(frame_image[0], camera_get_image()[0], MT9V03X_IMAGE_SIZE); // 整帧拷到私有缓冲
+                __DMB();                                                           // 内存屏障：确保拷贝完再复核帧序号
+                seq_after = camera_get_frame_seq();                                // 复核拷贝期间帧序号有无变化
+            } while(seq_before != seq_after);
+
+            last_seq = seq_after;           // 更新已处理帧序号（不靠清布尔标志，避免吞帧或重复帧）
+            main_frame_ts_us = frame_ts;    // 锁存与 frame_image 配套的时间戳
+            camera_frame_done();            // 顺手清一下逐飞库自带标志位，保持库状态整洁
+
+            // 2、加工私有缓冲里的图像：二值化、连通域、质心、去畸变反投影
+            camera_process_image((const uint8 (*)[MT9V03X_W])frame_image, &img);
 
 #if DEBUG_VISUAL
-            // 先把当前原始帧拷进图传缓冲，避免发送期间被库的双缓冲覆盖
-            memcpy(assistant_image[0], camera_get_image()[0], MT9V03X_IMAGE_SIZE);
-
-            // 调试：把本帧原始灰度图发给逐飞助手看
+            // 调试：把本帧原始灰度图发给逐飞助手看（frame_image 是私有缓冲，发送期间不会被覆写）
             // 115200 下发一帧约 2 秒，慢但能看；正式跑车记得把 DEBUG_VISUAL 关掉
             seekfree_assistant_camera_send();
 #endif
 
-            // 2、取走这段曝光区间的 IMU 增量
+            // 3、取走 IMU FIFO 里的陀螺增量和加速度模值
             imu_get_delta(&imu);
 
-            // 3、组帧并发送
+            // 4、组帧并发送
             wireless_send_frame(&img, &imu, status);
-
-            // 4、本帧处理完，清标志等下一帧
-            camera_frame_done();
         }
     }
 }
-

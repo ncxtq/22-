@@ -41,6 +41,9 @@ void camera_on_frame_irq(void);
 // 读取最近一帧完成时刻的时间戳（微秒）
 uint32 camera_get_timestamp_us(void);
 
+// 读取有效帧序号计数器（每完成一帧 CSI 有效采集加 1，用于主循环判新帧与一致性复核）
+uint32 camera_get_frame_seq(void);
+
 // 通知“这一帧已处理完”，准备等下一帧
 void camera_frame_done(void);
 

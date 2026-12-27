@@ -10,6 +10,9 @@ volatile uint32 camera_timestamp_us = 0;
 // 相邻两帧的时间间隔（微秒），60fps 下正常约 16667，方便在 Keil Watch 观察帧率与抖动
 volatile uint32 camera_frame_dt_us = 0;
 
+// 有效帧序号计数器：每次 CSI 有效帧完成中断加 1，用于主循环判断新帧、避免吞帧与重复帧
+volatile uint32 camera_frame_seq = 0;
+
 // 初始化硬件微秒定时器 GPT1（75MHz / 75 = 1MHz，每跳 1 下 = 1 微秒）
 // 32 位计数器约 71.5 分钟自然回绕一次，替代会每 7.16 秒突跳的 DWT->CYCCNT/600
 static void timing_init(void)
@@ -25,12 +28,20 @@ uint32 camera_get_now_us(void)
     return timer_get(GPT_TIM_1);
 }
 
-// CSI 帧完成中断调用：在整帧 DMA 搬完瞬间打时间戳，并算出与上一帧的时间间隔
+// 读取当前有效帧序号计数器
+uint32 camera_get_frame_seq(void)
+{
+    return camera_frame_seq;
+}
+
+// CSI 帧完成中断调用：在整帧 DMA 搬完瞬间打时间戳、算帧间隔、再递增帧序号
 void camera_on_frame_irq(void)
 {
     uint32 now = timer_get(GPT_TIM_1);              // 读当前微秒计数
     camera_frame_dt_us = now - camera_timestamp_us; // 无符号相减，自动兼容 32 位自然回绕
     camera_timestamp_us = now;                      // 保存本帧时间戳
+    __DMB();                                        // 内存屏障：保证时间戳先写完，再更新帧序号
+    camera_frame_seq++;                             // 帧序号加 1，通知主循环有新帧到达
 }
 
 // 摄像头初始化，内部循环重试直到成功
