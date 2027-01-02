@@ -1,5 +1,5 @@
 // 珠走玉盘 · 公共配置
-// 这里集中放阈值、帧格式、状态位等经常要改的常量
+// 这里集中放阈值、标定参数、状态机门限、帧格式、状态位等经常要改的常量
 
 #ifndef _app_h
 #define _app_h
@@ -7,14 +7,34 @@
 #include "zf_common_headfile.h"   // 统一包含逐飞库的类型定义
 
 // ---- 调试图传开关：1 开、0 关 ----
-// 开：调试串口 B12/B13 接 USB-TTL 转接板，逐飞助手实时看二值图
-// 关：正式跑车时关掉，避免 USB 图传占用主循环时间
+// 开：调试串口 B12/B13 接 USB-TTL 转接板，逐飞助手实时看灰度图
+// 关：正式跑车或测 60fps 流水线时关掉，避免串口图传阻塞主循环
 #define DEBUG_VISUAL    (1)
 
-// ---- 图像处理阈值（待现场标定）----
-#define IMG_THRESHOLD   (128)     // 固定二值化阈值，灰度大于它就算亮斑
-#define MIN_BLOB_AREA   (8)       // 最小光斑面积，用来滤掉噪点
-#define MAX_BLOB_AREA   (2000)    // 最大光斑面积，用来滤掉大片反光
+// ---- 图像 ROI 与基础阈值（待现场标定）----
+#define ROI_TOP_ROW         (12)      // ROI 顶行，仅扫描 [12, 119]，滤除地平线以上杂光
+#define IMG_THRESHOLD       (128)     // 固定二值化阈值，灰度大于它就算亮斑
+#define MIN_BLOB_AREA       (4)       // 最小有效光斑面积（滤除零星噪点）
+#define MAX_BLOB_AREA_COLD  (6000)    // 冷启动（LOST）最大面积
+#define MAX_BLOB_AREA_TRACK (10000)   // 跟踪 / 触底截断阶段最大面积
+#define MIN_BLOB_BRIGHTNESS (180)     // 有效光斑最低峰值灰度（滤除暗反光斑）
+#define COLD_HIGH_PEAK      (220)     // LOST 冷启动选优：优先选峰值 >= 220 的高亮斑
+
+// ---- 大斑形状过滤（仅对 area >= 80 且 max_row < 119 的完整大斑生效）----
+#define SHAPE_MIN_AREA      (80)      // 启用形状过滤的最小面积
+#define BLOB_MIN_FILL_RATIO (0.45f)   // 最小填充率 = area / (bw * bh)
+#define BLOB_MIN_ASPECT     (0.4f)    // 最小长宽比 = bw / bh
+#define BLOB_MAX_ASPECT     (4.5f)    // 最大长宽比 = bw / bh
+
+// ---- 三态（LOST / DETECTING / TRACKING）+ 极简 CLIPPING 状态机参数 ----
+#define LOCK_CONFIRM_FRAMES (2)       // DETECTING 连续确认帧数（第 1 帧对外报 N=0）
+#define TRACK_BASE_GATE_PX  (28.0f)   // 质心匹配门限基数：DETECTING=28px，TRACKING=28*(miss+1)
+#define TRACK_MAX_MISS      (2)       // TRACKING 连续容错丢帧上限（miss > 2 回 LOST）
+#define TRACK_BLIND_ROW     (114)     // 丢帧时上次底边 >= 114 判为进盲区，直接回 LOST
+#define CLIP_ENTER_ROW      (119)     // 光斑底边触底（max_row == 119）进入 CLIPPING
+#define CLIP_EXIT_ROW       (115)     // CLIPPING 底边回落到 <= 115 防抖回 TRACKING
+#define CLIP_MATCH_MIN_ROW  (110)     // CLIPPING 阶段候选光斑底边要求 >= 110
+#define CLIP_MAX_DU_PX      (35.0f)   // CLIPPING 阶段横向匹配门限 |du| <= 35px
 
 // ---- 相机内参（标定 v3：目前最好的一版，r=1.59 数值反解通过；OpenCV 5.1.0 张正友法）----
 #define CAM_FX  (64.04360450485542f)   // 焦距 fx，单位像素
@@ -29,28 +49,21 @@
 #define CAM_P1  (0.0010064207117361972f)  // 切向畸变 p1
 #define CAM_P2  (-0.0010852785908845913f) // 切向畸变 p2
 
-// ---- 去畸变有效半径保护 ----
-// 目前最好的一版标定参数，r=1.59 数值反解通过：
-// r≤1.59 约覆盖全图 97.88% 整数像素，8 次迭代最大回代残差约 0.0715px；
-// 0.25px 亚像素网格约覆盖 97.85%，float32 最大残差约 0.0797px，无点超过 0.1px。
-// 真实角度精度和安装外参仍需独立验收。
-// 超出此半径就按“无目标”处理，让壳内走盲推
+// ---- 去畸变有效半径保护（已前置到候选过滤，超出半径直接剔除）----
 #define UNDIST_MAX_R   (1.59f)
 
-// ---- 相机系 -> 头部系 旋转矩阵 R_cam2head ----
-// 拆成两部分：名义轴置换（由 4.1/4.2 轴向定义直接推出，安装零误差也必须有）
-//             × 安装角小误差（外参标定得到，当前未标定，先用单位阵）
-// 名义轴置换：头部 x(前)=相机 z，头部 y(左)=-相机 x，头部 z(上)=-相机 y
-// 即 d_head = (d_cam_z, -d_cam_x, -d_cam_y)
-#define CAM_R00 (0.0f)    // 名义：0
-#define CAM_R01 (0.0f)    // 名义：0
-#define CAM_R02 (1.0f)    // 名义：1
-#define CAM_R10 (-1.0f)   // 名义：-1
-#define CAM_R11 (0.0f)    // 名义：0
-#define CAM_R12 (0.0f)    // 名义：0
-#define CAM_R20 (0.0f)    // 名义：0
-#define CAM_R21 (-1.0f)   // 名义：-1
-#define CAM_R22 (0.0f)    // 名义：0
+// ---- 相机系 -> 头部系 旋转矩阵 R_cam2head（按名义 15° 向下俯角，待后续外参实测微调）----
+// 名义轴置换 (前=zc, 左=-xc, 上=-yc) 后绕头部左轴(y)向下俯倾 15°
+// cos(15°) = 0.96592583, sin(15°) = 0.25881905
+#define CAM_R00 (0.0f)
+#define CAM_R01 (-0.25881905f)
+#define CAM_R02 (0.96592583f)
+#define CAM_R10 (-1.0f)
+#define CAM_R11 (0.0f)
+#define CAM_R12 (0.0f)
+#define CAM_R20 (0.0f)
+#define CAM_R21 (-0.96592583f)
+#define CAM_R22 (-0.25881905f)
 
 // ---- 29 字节帧格式 ----
 #define FRAME_HEAD_1    (0x5A)    // 帧头第一个字节
@@ -59,25 +72,14 @@
 
 // ---- 状态位 bit 定义 ----
 #define STATUS_NO_TARGET    (0x01)   // bit0：本帧无目标
-#define STATUS_IMU_FAIL     (0x02)   // bit1：IMU 异常
-#define STATUS_OVEREXP      (0x04)   // bit2：画面过曝
-
-// ---- 第 5 步过滤：亮度阈值（第一版，待标定）----
-// 用法：连通域的峰值灰度，低于此值的判为反光假斑
-// 为什么用峰值不用平均灰度：峰值代表信标最亮处，真信标接近饱和、反光斑明显更暗，
-// 区分度更好；后面判断过曝（STATUS_OVEREXP）时也直接看峰值是否顶到 255
-#define MIN_BLOB_BRIGHTNESS (180)
-
-// ---- 第二版预留：最近帧锁定 + 连续 N 帧确认（当前未启用）----
-// 升级思路：面积/亮度初筛 -> 距离上一帧质心最近者优先 -> 连续 N 帧确认
-// 将来实现时启用下面的宏即可，不需要动 blobs 那套结构
-// #define LOCK_CONFIRM_FRAMES  (5)    // 连续多少帧确认后才算锁定
-// #define LOCK_MAX_JUMP        (20)   // 相邻帧质心允许的最大位移（像素），超过视为新目标
+#define STATUS_IMU_FAIL     (0x02)   // bit1：IMU 异常或超限截断
+#define STATUS_OVEREXP      (0x04)   // bit2：画面过曝（判据暂缓，待下一轮拍板）
+#define STATUS_CLIPPING     (0x08)   // bit3：目标触底截断（CLIPPING 状态）
 
 // ---- IMU 参数（逐飞 IMU660RC / LSM6DSV16X，1000Hz HAODR）----
 #define IMU_CALIB_SAMPLES   (100)     // 上电静止零偏校准采样点数（100 点约 0.1 秒）
 #define IMU_DT_S            (0.001f)  // 1000Hz 采样周期（秒）
-#define IMU_DELTA_MAX_LSB   (500)     // 单帧增量截断上限：±5°（0.01°/LSB 对应 ±500）
+#define IMU_DELTA_MAX_LSB   (1500)    // 单帧增量截断上限：±15°（0.01°/LSB 对应 ±1500）
 
 // ---- IMU 轴 -> 头部坐标系 (FLU: x前/y左/z上) 映射矩阵 ----
 // 桌面调通阶段先用恒等矩阵（直接输出模块丝印 X/Y/Z）
